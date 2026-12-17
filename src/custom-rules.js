@@ -16,7 +16,12 @@ export const EMPTY_SET = Object.freeze({
   version: "empty-v1",
   rules: [],
 });
-const len = (s) => Array.from(s).length;
+export function codePointLength(text) {
+  if (!/[\uD800-\uDBFF]/.test(text)) return text.length;
+  let count = 0;
+  for (const _ of text) count++;
+  return count;
+}
 const types = ["contains", "missing", "less", "more"];
 const scopes = {
   market: ["any", "US"],
@@ -29,8 +34,8 @@ export function validateRule(rule) {
     return { errors: { rule: "规则无效" } };
   const name = typeof rule.name === "string" ? rule.name.trim() : "";
   const message = typeof rule.message === "string" ? rule.message.trim() : "";
-  if (!name || len(name) > 60) errors.name = "请输入 1–60 个字符的规则名称。";
-  if (!message || len(message) > 500)
+  if (!name || codePointLength(name) > 60) errors.name = "请输入 1–60 个字符的规则名称。";
+  if (!message || codePointLength(message) > 500)
     errors.message = "请输入 1–500 个字符的修改提示。";
   if (!types.includes(rule.type)) errors.type = "请选择条件类型。";
   if (!["REVIEW", "SUGGESTION"].includes(rule.severity))
@@ -47,7 +52,7 @@ export function validateRule(rule) {
     const terms = lines
       .map((x) => (typeof x === "string" ? x.trim().normalize("NFC") : ""))
       .filter(Boolean);
-    if (!terms.length || terms.length > 20 || terms.some((x) => len(x) > 100))
+    if (!terms.length || terms.length > 20 || terms.some((x) => codePointLength(x) > 100))
       errors.value = "请输入 1–20 个词句，每项最多 100 个字符。";
     if (new Set(terms.map((x) => x.toLowerCase())).size !== terms.length)
       errors.value = "词句重复，请删除重复项。";
@@ -142,46 +147,69 @@ export async function writeCustom(expected, rules, builtinDisabled) {
     ? navigator.locks.request(CUSTOM_KEY, write)
     : write();
 }
-export function evaluateRule(rule, input) {
-  if (!input.title.trim() || len(input.title) > 5000)
-    return { state: "SKIPPED", reason: "输入无效" };
+// Built-ins preserve case. Personal rules lowercase each NFC grapheme independently.
+// Both report original code-point ranges, even for matches inside one grapheme.
+export function matchingText(title, lowercase = false) {
+  // CRLF is one grapheme, so it cannot use the direct ASCII offsets.
+  if (!/[^\x00-\x7f]|\r/.test(title)) {
+    return {
+      text: lowercase ? title.toLowerCase() : title,
+      span: (index, size) => [index, index + size],
+    };
+  }
+  let text = "", offset = 0;
+  const map = [];
+  const segmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
+  for (const { segment } of segmenter.segment(title)) {
+    const normalized = segment.normalize("NFC");
+    const part = lowercase ? normalized.toLowerCase() : normalized;
+    const range = [offset, offset + codePointLength(segment)];
+    for (let i = 0; i < part.length; i++) map.push(range);
+    text += part;
+    offset = range[1];
+  }
+  return {
+    text,
+    span: (index, size) => [map[index][0], map[index + size - 1][1]],
+  };
+}
+
+// The engine supplies a fresh context for one validated title. Draft previews
+// call this directly and must validate their own input.
+export function evaluateRule(rule, input, context) {
+  if (!context) {
+    context = { length: codePointLength(input.title) };
+    if (!input.title.trim() || context.length > 5000)
+      return { state: "SKIPPED", reason: "输入无效" };
+  }
   for (const key of Object.keys(scopes))
     if (rule[key] !== "any" && rule[key] !== input[key])
       return {
         state: "SKIPPED",
         reason: `${key === "market" ? "市场" : key === "language" ? "语言" : "类目"}范围不符或未指定`,
       };
-  const length = len(input.title);
+  const { length } = context;
   if (rule.type === "less" || rule.type === "more")
     return {
       state: "EXECUTED",
       hit: rule.type === "less" ? length < rule.value : length > rule.value,
       spans: [],
     };
-  let text = "",
-    map = [],
-    offset = 0;
-  for (const { segment } of new Intl.Segmenter("en", {
-    granularity: "grapheme",
-  }).segment(input.title)) {
-    const part = segment.normalize("NFC").toLowerCase(),
-      end = offset + len(segment);
-    for (let i = 0; i < part.length; i++) map.push([offset, end]);
-    text += part;
-    offset = end;
-  }
+  const { text, span } = context.folded ??= matchingText(input.title, true);
+  if (rule.type === "missing")
+    return {
+      state: "EXECUTED",
+      hit: !rule.value.some((word) => text.includes(word.toLowerCase())),
+      spans: [],
+    };
   const spans = [];
   for (const word of rule.value) {
     const term = word.toLowerCase();
     let index = 0;
     while ((index = text.indexOf(term, index)) !== -1) {
-      spans.push([map[index][0], map[index + term.length - 1][1]]);
+      spans.push(span(index, term.length));
       index += Math.max(1, term.length);
     }
   }
-  return {
-    state: "EXECUTED",
-    hit: rule.type === "contains" ? spans.length > 0 : spans.length === 0,
-    spans: rule.type === "contains" ? spans : [],
-  };
+  return { state: "EXECUTED", hit: spans.length > 0, spans };
 }

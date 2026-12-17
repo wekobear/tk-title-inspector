@@ -526,12 +526,6 @@ details.rule > summary:hover { background: var(--fill); }
   .workbench-grid { grid-template-columns: 1fr; }
   .lex-columns { grid-template-columns: 1fr; }
   .diff-grid { grid-template-columns: 1fr; }
-  .table-wrap.table-desktop { display: none; }
-  .row-cards { display: flex; }
-}
-
-@media (min-width: 961px) {
-  .row-cards { display: none; }
 }
 
 @media (max-width: 720px) {

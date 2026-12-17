@@ -227,7 +227,7 @@ test("maximum definitions and 500 history snapshots round trip; quota failure pr
   const { loadHistory, saveHistory } = await import("../src/storage.js");
   let raw = null;
   globalThis.localStorage = {
-    getItem: () => raw,
+    getItem: key => key.endsWith(".extra") ? null : raw,
     setItem: (_, v) => {
       raw = v;
     },
@@ -249,7 +249,7 @@ test("maximum definitions and 500 history snapshots round trip; quota failure pr
   const legacy = structuredClone(records[0]);
   delete legacy.result.customRuleVersion;
   globalThis.localStorage = {
-    getItem: () => JSON.stringify([legacy]),
+    getItem: key => key.endsWith(".extra") ? null : JSON.stringify([legacy]),
     setItem: () => {},
   };
   assert.equal(loadHistory().records.length, 1);

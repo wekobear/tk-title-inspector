@@ -1,10 +1,18 @@
 import Papa from 'papaparse';
 import { unzipSync, strFromU8 } from 'fflate';
+import { codePointLength } from './custom-rules.js';
 import { DEFAULT_INPUT } from './engine.js';
 
 export const MAX_ROWS=100, MAX_BYTES=5*1024*1024;
 const fields={title_original:'title',title:'title',market:'market',language:'language',category:'category',brand_status:'brandStatus',brand:'brand',brand_name:'brand',product_type:'productType',features:'features',facts_source:'factsSource',facts_complete:'factsComplete'};
 const headers=['title_original','market','language','category','brand_status','brand_name','product_type','features','facts_source','facts_complete'];
+// Keep the header and at most one excess non-empty row. CSV parsing must
+// continue to the end so malformed quoting still takes precedence.
+function collect(table, cells, rowNumber) {
+  if (!table.length || (table.length <= MAX_ROWS + 1 && cells.some(v => v != null && v !== ''))) {
+    table.push({cells, rowNumber});
+  }
+}
 function normalizeRows(table, fileName) {
   if(!table.length)throw new Error('文件为空，请下载并填写模板。');
   const cols=table[0].cells.map(v=>String(v??'').replace(/^\uFEFF/,'').trim().toLowerCase());
@@ -13,7 +21,7 @@ function normalizeRows(table, fileName) {
   if(new Set(mapped).size!==mapped.length)throw new Error('列名重复或存在重复别名，请只保留一列。');
   const unknown=cols.filter(c=>!fields[c]);
   if(unknown.length)throw new Error(`无法识别列：${unknown.join('、')}。请使用模板列名，避免遗漏资料。`);
-  const data=table.slice(1).filter(r=>r.cells.some(v=>v!==null&&v!==undefined&&v!==''));
+  const data=table.slice(1);
   if(!data.length)throw new Error('没有可检测的商品行。');
   if(data.length>MAX_ROWS)throw new Error('每批最多100条；请拆分文件后导入，未截断任何记录。');
   return {fileName,rows:data.map(({cells,rowNumber})=>{
@@ -36,19 +44,22 @@ function normalizeRows(table, fileName) {
     if(!['en','unknown'].includes(input.language))error='当前仅支持 en 或 unknown 语言。';
     if(!['fitness','other','unknown'].includes(input.category))error='category 仅支持 fitness、other 或 unknown。';
     if(!['branded','unbranded','unknown'].includes(input.brandStatus))error='brand_status 仅支持 branded、unbranded 或 unknown。';
-    if(Object.values(input).some(v=>typeof v==='string'&&Array.from(v).length>5000))error='单元格超过本工具5000字符保护上限。';
+    if(Object.values(input).some(v=>typeof v==='string'&&v.length>5000&&codePointLength(v)>5000))error='单元格超过本工具5000字符保护上限。';
     return {rowNumber,input,error};
   })};
 }
 export function parseCSV(text,fileName='粘贴 CSV') {
-  const table=[];let cursor=0, rowNumber=1;const errors=[];
-  Papa.parse(text.replace(/^\uFEFF/,''),{dynamicTyping:false,skipEmptyLines:false,step(result){
+  text=text.replace(/^\uFEFF/,'');
+  const table=[];
+  let cursor=0, rowNumber=1, error;
+  Papa.parse(text,{dynamicTyping:false,skipEmptyLines:false,step(result){
     const current=result.meta.cursor;
-    table.push({cells:result.data,rowNumber});
-    rowNumber+=(text.replace(/^\uFEFF/,'').slice(cursor,current).match(/\r\n|\r|\n/g)||[]).length;
-    cursor=current;errors.push(...result.errors.filter(e=>e.code!=='UndetectableDelimiter'));
+    collect(table,result.data,rowNumber);
+    rowNumber+=(text.slice(cursor,current).match(/\r\n|\r|\n/g)||[]).length;
+    cursor=current;
+    error ??= result.errors.find(e=>e.code!=='UndetectableDelimiter');
   }});
-  if(errors.length)throw new Error(`CSV 格式错误：${errors[0].message}`);
+  if(error)throw new Error('CSV 格式错误：'+error.message);
   return normalizeRows(table,fileName);
 }
 export function preflightXlsx(bytes) {
@@ -74,15 +85,30 @@ export async function parseImport(file){
   const buffer=await file.arrayBuffer();
   try{preflightXlsx(new Uint8Array(buffer));}catch(e){throw new Error(e.message?.includes('Excel')||e.message?.includes('XLSX')?e.message:'无法读取 XLSX 文件，请确认文件未损坏且未加密。');}
   const {readSheet}=await import('read-excel-file/browser');
-  let data;try{data=await readSheet(new Blob([buffer]));}catch{throw new Error('无法解析 Excel，请确认文件未加密且格式有效。');}
-  const width=data[0]?.length||0;
-  return normalizeRows(data.map((cells,i)=>({cells:Array.from({length:Math.max(width,cells.length)},(_,j)=>cells[j]??''),rowNumber:i+1})),file.name);
+  let data;try{data=await readSheet(buffer);}catch{throw new Error('无法解析 Excel，请确认文件未加密且格式有效。');}
+  const table=[];
+  for(const [i,cells] of data.entries()){
+    collect(table,cells,i+1);
+    if(table.length>MAX_ROWS+1)break;
+  }
+  const width=table[0]?.cells.length||0;
+  for(const row of table){
+    const cells=row.cells;
+    row.cells=Array.from({length:Math.max(width,cells.length)},(_,j)=>cells[j]??'');
+  }
+  return normalizeRows(table,file.name);
 }
 export function parsePasted(text,baseInput=DEFAULT_INPUT){
   if(text.length>MAX_BYTES)throw new Error('粘贴内容过大。');
-  const rows=text.split(/\r\n|\n|\r/).map((title,i)=>({rowNumber:i+1,input:{...baseInput,title},error:null})).filter(r=>r.input.title!=='');
+  const rows=[];
+  let rowNumber=0;
+  for(const [,title] of text.matchAll(/([^\r\n]*)(?:\r\n?|\n|$)/g)){
+    rowNumber++;
+    if(!title)continue;
+    if(rows.length===MAX_ROWS)throw new Error('每批最多100条，请拆分后检测。');
+    rows.push({rowNumber,input:{...baseInput,title},error:null});
+  }
   if(!rows.length)throw new Error('请至少输入一条标题。');
-  if(rows.length>MAX_ROWS)throw new Error('每批最多100条，请拆分后检测。');
   return {fileName:'逐行粘贴',rows};
 }
 function download(content,name,type='text/csv;charset=utf-8'){

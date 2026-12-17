@@ -1,6 +1,6 @@
 import RuleSwitch from './RuleSwitch.jsx';
 import CustomRules from './CustomRules.jsx';
-import {readCustom, writeCustom} from './custom-rules.js';
+import {CUSTOM_KEY, codePointLength as cpLength, readCustom, writeCustom} from './custom-rules.js';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   RULES,
@@ -9,13 +9,14 @@ import {
   DEFAULT_INPUT,
   SAMPLE_INPUT,
   inspect,
+  prepareBatch,
   suggestFormatting,
   reviewRequirements,
   canRecordReview,
 } from './engine.js';
 import { issueGuidance } from './issue-guidance.js';
 import { parseImport, parsePasted, downloadTemplate, exportResults } from './files.js';
-import { loadHistory, saveHistory, upsertRecord } from './storage.js';
+import { openHistory } from './storage.js';
 
 /* ================= 常量与文案 ================= */
 
@@ -61,10 +62,6 @@ const BRAND_STATUS_OPTIONS = [
 
 /* ================= 纯工具函数 ================= */
 
-function cpLength(text) {
-  return Array.from(text || '').length;
-}
-
 function formatTime(iso) {
   if (!iso) return '';
   try {
@@ -76,61 +73,14 @@ function formatTime(iso) {
   }
 }
 
-const INPUT_FIELDS = [
-  'title',
-  'market',
-  'language',
-  'category',
-  'brandStatus',
-  'brand',
-  'productType',
-  'features',
-  'factsSource',
-  'factsComplete',
-];
-
-function buildInput(form) {
-  const input = {};
-  for (const key of INPUT_FIELDS) input[key] = form[key];
-  input.title = typeof input.title === 'string' ? input.title : '';
-  input.factsComplete = Boolean(input.factsComplete);
-  return input;
-}
-
-function sameInput(a, b) {
-  if (!a || !b) return false;
-  return INPUT_FIELDS.every((key) => (a[key] || '') === (b[key] || '') && Boolean(a.factsComplete) === Boolean(b.factsComplete));
-}
-
-function emptyForm() {
-  return {
-    title: '',
-    market: DEFAULT_INPUT.market,
-    language: DEFAULT_INPUT.language,
-    category: DEFAULT_INPUT.category,
-    brandStatus: DEFAULT_INPUT.brandStatus,
-    brand: '',
-    productType: '',
-    features: '',
-    factsSource: '',
-    factsComplete: false,
-  };
-}
+const INPUT_FIELDS = Object.keys(DEFAULT_INPUT);
 
 function formFromInput(input) {
-  const form = emptyForm();
-  for (const key of INPUT_FIELDS) {
-    if (input && input[key] !== undefined && input[key] !== null) form[key] = input[key];
-  }
-  return form;
+  return Object.fromEntries(INPUT_FIELDS.map(key => [key, input[key] ?? DEFAULT_INPUT[key]]));
 }
 
-function sampleForm() {
-  const form = formFromInput(SAMPLE_INPUT || {});
-  // 示例仅为体验：事实来源使用演示说明，且不声明“事实已齐备”。
-  form.factsSource = (SAMPLE_INPUT && SAMPLE_INPUT.factsSource) || '演示资料，仅用于体验';
-  form.factsComplete = false;
-  return form;
+function errorMessage(error) {
+  return error?.message || String(error);
 }
 
 function sourceTypeLabel(sourceType) {
@@ -143,61 +93,27 @@ function coverageStateLabel(state) {
 
 /** 用码点区间在标题上渲染高亮（不使用 innerHTML）。 */
 function HighlightTitle({ title, issues }) {
-  const chars = Array.from(title || '');
-  const flagBySeverity = chars.map(() => null); // 'REVIEW' | 'SUGGESTION'
-  const validIssues = (issues || []).filter(
-    (issue) => Array.isArray(issue.spans) && issue.spans.length > 0
-  );
-  for (const issue of validIssues) {
-    for (const span of issue.spans) {
-      const start = Math.max(0, Number(span[0]) || 0);
-      const end = Math.min(chars.length, Number(span[1]) || 0);
-      for (let i = start; i < end; i += 1) {
-        if (!flagBySeverity[i]) flagBySeverity[i] = issue.severity;
-        else if (flagBySeverity[i] !== issue.severity) flagBySeverity[i] = 'REVIEW';
+  const chars = Array.from(title);
+  const severity = Array(chars.length).fill(null);
+  for (const issue of issues) {
+    for (const [start, end] of issue.spans) {
+      for (let i = start; i < end && i < chars.length; i++) {
+        if (severity[i] !== 'REVIEW') severity[i] = issue.severity;
       }
     }
   }
   const parts = [];
-  let buffer = [];
-  let current = null;
-  const flush = (key) => {
-    if (buffer.length === 0) return;
-    const text = buffer.join('');
-    if (current === 'REVIEW') {
-      parts.push(
-        <mark className="hl-mark" key={key}>
-          {text}
-        </mark>
-      );
-    } else if (current === 'SUGGESTION') {
-      parts.push(
-        <span className="hl-mark hl-mark-suggestion" key={key}>
-          {text}
-        </span>
-      );
-    } else {
-      parts.push(<span key={key}>{text}</span>);
-    }
-    buffer = [];
-  };
-  flagBySeverity.forEach((flag, index) => {
-    if (flag !== current) {
-      flush(`p${index}`);
-      current = flag;
-    }
-    buffer.push(chars[index]);
-  });
-  flush(`p${chars.length}`);
-  if (parts.length === 0) parts.push(<span key="empty">{title}</span>);
+  for (let start = 0; start < chars.length;) {
+    const tone = severity[start];
+    let end = start + 1;
+    while (end < chars.length && severity[end] === tone) end++;
+    const text = chars.slice(start, end).join('');
+    parts.push(tone === 'REVIEW'
+      ? <mark className="hl-mark" key={start}>{text}</mark>
+      : <span className={tone ? 'hl-mark hl-mark-suggestion' : undefined} key={start}>{text}</span>);
+    start = end;
+  }
   return <>{parts}</>;
-}
-
-function sliceSpan(title, span) {
-  const chars = Array.from(title || '');
-  const start = Math.max(0, Number(span[0]) || 0);
-  const end = Math.min(chars.length, Number(span[1]) || 0);
-  return chars.slice(start, end).join('');
 }
 
 /* ================= 通用小组件 ================= */
@@ -257,6 +173,16 @@ function InputPanel({
   engineError,
   rulesBlocked,
 }) {
+  function selectField(name, id, label, options) {
+    return (
+      <Field label={label} htmlFor={id}>
+        <select id={id} className="select" value={form[name]}
+          onChange={event => onFormChange(name, event.target.value)}>
+          {options.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </Field>
+    );
+  }
   const charCount = cpLength(form.title);
   const disabled = checking || charCount === 0 || rulesBlocked;
   return (
@@ -288,50 +214,11 @@ function InputPanel({
       </div>
 
       <div className="field-row">
-        <Field label="目标市场" htmlFor="market-select">
-          <select
-            id="market-select"
-            className="select"
-            value={form.market}
-            onChange={(event) => onFormChange('market', event.target.value)}
-          >
-            {MARKET_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="语言" htmlFor="language-select">
-          <select
-            id="language-select"
-            className="select"
-            value={form.language}
-            onChange={(event) => onFormChange('language', event.target.value)}
-          >
-            {LANGUAGE_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </Field>
+        {selectField('market', 'market-select', '目标市场', MARKET_OPTIONS)}
+        {selectField('language', 'language-select', '语言', LANGUAGE_OPTIONS)}
       </div>
 
-      <Field label="类目" htmlFor="category-select">
-        <select
-          id="category-select"
-          className="select"
-          value={form.category}
-          onChange={(event) => onFormChange('category', event.target.value)}
-        >
-          {CATEGORY_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-      </Field>
+      {selectField('category', 'category-select', '类目', CATEGORY_OPTIONS)}
 
       <details className="facts">
         <summary>
@@ -342,20 +229,7 @@ function InputPanel({
             这些字段不是必填：不填也能得到格式草稿。填写后引擎可对照品牌、产品类型等事实；
             “事实来源”需写真实资料出处，勾选“事实已齐备”表示你已核对资料，工具不会替你核验。
           </p>
-          <Field label="品牌状态" htmlFor="brand-status-select">
-            <select
-              id="brand-status-select"
-              className="select"
-              value={form.brandStatus}
-              onChange={(event) => onFormChange('brandStatus', event.target.value)}
-            >
-              {BRAND_STATUS_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </Field>
+          {selectField('brandStatus', 'brand-status-select', '品牌状态', BRAND_STATUS_OPTIONS)}
           <Field
             label="规范品牌名"
             hint={form.brandStatus !== 'branded' ? '选择“有品牌”后填写' : '与包装一致的规范写法'}
@@ -467,7 +341,7 @@ function IssueItem({ issue, title }) {
 function CoverageList({ coverage }) {
   return (
     <div className="cover-grid">
-      {(coverage || []).map((row) => (
+      {coverage.map((row) => (
         <div className="cover-row" key={row.ruleId}>
           <span className="cover-name">
             <span className={row.state === 'EXECUTED' ? 'dot dot-ink' : 'dot'} aria-hidden="true" />
@@ -489,7 +363,7 @@ function CoverageList({ coverage }) {
 }
 
 function DraftNotice({ result }) {
-  const missing = (result.missing || []).filter(item => !item.startsWith('研究规则'));
+  const missing = result.missing.filter(item => !item.startsWith('研究规则'));
   const directions = {
     '未选择受支持的美国 / 英语范围': '在检测范围中选择美国 / 英语；其他范围目前仅检查空白格式。',
     '尚未指定商品类目': '在检测范围中选择商品类目。',
@@ -518,8 +392,6 @@ function CandidatePanel({
   onCandidateChange,
   onTidySpaces,
   onRecheck,
-  onCopy,
-  copyMsg,
   rechecking,
   rulesStale,
 }) {
@@ -527,19 +399,13 @@ function CandidatePanel({
   const textareaRef = useRef(null);
   useEffect(() => setCopyState(null), [candidate]);
 
-  const doCopy = useCallback(async () => {
-    const text = candidate || '';
-    if (!text) return;
+  async function doCopy() {
+    if (!candidate) return;
     let ok = false;
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-        ok = true;
-      }
+      await navigator.clipboard.writeText(candidate);
+      ok = true;
     } catch {
-      ok = false;
-    }
-    if (!ok && textareaRef.current) {
       try {
         textareaRef.current.select();
         ok = document.execCommand('copy');
@@ -548,8 +414,7 @@ function CandidatePanel({
       }
     }
     setCopyState(ok ? 'ok' : 'fail');
-    onCopy(ok);
-  }, [candidate, onCopy]);
+  }
 
   const candidateCount = cpLength(candidate);
   return (
@@ -592,35 +457,26 @@ function CandidatePanel({
         </button>
       </div>
       {copyState ? (
-        <p className={copyState === 'ok' ? 'msg msg-ok' : 'msg msg-error'} style={{ margin: 0 }}>
+        <p role="status" className={copyState === 'ok' ? 'msg msg-ok' : 'msg msg-error'} style={{ margin: 0 }}>
           {copyState === 'ok' ? '已复制修改后标题。' : '复制失败，请手动选中文本复制。'}
         </p>
       ) : null}
-      {copyMsg ? <span className="sr-only" aria-live="polite">{copyMsg}</span> : null}
       <p className="inline-note" style={{ margin: 0 }}>
         先按上方提示修改，再检测一次。整理空格只改这里的普通空格，原标题会保留；检测后保存修改稿。
       </p>
       {candidateResult ? (
         <div className="diff-grid">
-          <div className="diff-cell">
-            <div className="lbl">
-              <span>原标题</span>
-              <span className="mono">
-                待核验 {result.counts.review} · 建议 {result.counts.suggestion} · {result.length} 字符
-              </span>
+          {[result, candidateResult].map((item, i) => (
+            <div className="diff-cell" key={item.id}>
+              <div className="lbl">
+                <span>{i ? '修改后（已检测）' : '原标题'}</span>
+                <span className="mono">
+                  待核验 {item.counts.review} · 建议 {item.counts.suggestion} · {item.length} 字符
+                </span>
+              </div>
+              <div className="txt">{item.title}</div>
             </div>
-            <div className="txt">{result.title}</div>
-          </div>
-          <div className="diff-cell">
-            <div className="lbl">
-              <span>修改后（已检测）</span>
-              <span className="mono">
-                待核验 {candidateResult.counts.review} · 建议 {candidateResult.counts.suggestion} ·{' '}
-                {candidateResult.length} 字符
-              </span>
-            </div>
-            <div className="txt">{candidateResult.title}</div>
-          </div>
+          ))}
         </div>
       ) : (
         <p className="inline-note" style={{ margin: 0 }}>
@@ -641,28 +497,11 @@ function CandidatePanel({
 
 function ReviewPanel({ result, candidateResult, candidate, checkedIds, onToggle, onRecord, reviewed, reviewedAt, currentCustomVersion }) {
   const effectiveResult = candidateResult || result;
-  const requirements = useMemo(() => {
-    try {
-      return reviewRequirements(effectiveResult.input || result.input);
-    } catch {
-      return [];
-    }
-  }, [effectiveResult, result]);
+  const requirements = useMemo(() => reviewRequirements(effectiveResult.input), [effectiveResult]);
+  const reviewIssues = effectiveResult.issues.filter(issue => issue.severity === 'REVIEW');
+  const eligible = canRecordReview({ result, candidateResult, candidate, checkedIds, currentCustomVersion });
 
-  const reviewIssues = useMemo(
-    () => (effectiveResult.issues || []).filter((issue) => issue.severity === 'REVIEW'),
-    [effectiveResult]
-  );
-
-  const eligible = useMemo(() => {
-    try {
-      return canRecordReview({ result, candidateResult, candidate, checkedIds, currentCustomVersion });
-    } catch {
-      return false;
-    }
-  }, [result, candidateResult, candidate, checkedIds, currentCustomVersion]);
-
-  const blockers = result.missing.filter(item => !item.startsWith('研究规则')); 
+  const blockers = result.missing.filter(item => !item.startsWith('研究规则'));
   if (result.ruleVersion !== RULE_VERSION || result.customRuleVersion !== currentCustomVersion || (candidateResult && (candidateResult.ruleVersion !== RULE_VERSION || candidateResult.customRuleVersion !== currentCustomVersion))) blockers.push('规则已更新，重新检测原标题和修改稿后才能记录复核。');
   if (!candidateResult) blockers.push('候选标题尚未重新检测（需以最新候选为准）。');
   else if (candidateResult.status === 'INVALID_INPUT') blockers.push('候选标题输入无效，需修正后重新检测。');
@@ -688,11 +527,10 @@ function ReviewPanel({ result, candidateResult, candidate, checkedIds, onToggle,
           <div className="review-block-reason" style={{ border: 'none', padding: 0, marginTop: 0 }}>
             <p style={{ margin: '0 0 6px', fontWeight: 600, color: 'var(--ink)' }}>当前待核验问题（未处理完不能记录复核）：</p>
             <ul>
-              {reviewIssues.map((issue) => (
-                <li key={issue.id}>
-                  {issueGuidance(issue, effectiveResult.title).headline}：{issueGuidance(issue, effectiveResult.title).action}
-                </li>
-              ))}
+              {reviewIssues.map((issue) => {
+                const { headline, action } = issueGuidance(issue, effectiveResult.title);
+                return <li key={issue.id}>{headline}：{action}</li>;
+              })}
             </ul>
           </div>
         ) : null}
@@ -757,8 +595,6 @@ function ResultPanel({
   onCandidateChange,
   onTidySpaces,
   onRecheck,
-  onCopy,
-  copyMsg,
   rechecking,
   onToggleCheck,
   onRecordReview,
@@ -822,8 +658,6 @@ function ResultPanel({
               onCandidateChange={onCandidateChange}
               onTidySpaces={onTidySpaces}
               onRecheck={onRecheck}
-              onCopy={onCopy}
-              copyMsg={copyMsg}
               rechecking={rechecking}
               rulesStale={result.ruleVersion !== RULE_VERSION || result.customRuleVersion !== currentCustomVersion}
             />
@@ -838,7 +672,7 @@ function ResultPanel({
               aria-expanded={showCoverage}
               onClick={() => setShowCoverage((value) => !value)}
             >
-              {showCoverage ? '收起检查覆盖明细' : `展开检查覆盖明细（${(result.coverage || []).length} 项）`}
+              {showCoverage ? '收起检查覆盖明细' : `展开检查覆盖明细（${result.coverage.length} 项）`}
             </button>
             {showCoverage ? (
               <div style={{ marginTop: 10 }}>
@@ -876,7 +710,14 @@ const BATCH_FILTERS = [
   { value: 'error', label: '解析/执行错误' },
 ];
 
+const narrow = window.matchMedia('(max-width: 960px)');
+function watchWidth(listener) {
+  narrow.addEventListener('change', listener);
+  return () => narrow.removeEventListener('change', listener);
+}
+
 function BatchPanel({ baseForm, records, onPersist, onOpenRow, customStore }) {
+  const mobile = React.useSyncExternalStore(watchWidth, () => narrow.matches);
   const [rows, setRows] = useState([]);
   const [sourceLabel, setSourceLabel] = useState('');
   const [parseError, setParseError] = useState('');
@@ -888,49 +729,35 @@ function BatchPanel({ baseForm, records, onPersist, onOpenRow, customStore }) {
   const [runMsg, setRunMsg] = useState('');
   const [runError, setRunError] = useState('');
   const [importing, setImporting] = useState(false);
-  const fileRef = useRef(null);
 
-  const applyParsed = useCallback((parsed, label) => {
-    const list = (parsed.rows || []).map((row) => ({
-      rowNumber: row.rowNumber,
-      input: row.input || buildInput(emptyForm()),
-      error: row.error || '',
-      result: null,
-      runError: '',
-    }));
+  function applyParsed(parsed, label) {
+    const list = parsed.rows;
     setRows(list);
     setSourceLabel(label);
     setSelected(new Set());
-    setRunMsg(
-      list.length > 0
-        ? `已载入 ${list.length} 行（来源：${label}），替换了之前的批量工作区。尚未检测，点击“开始批量检测”执行。`
-        : '未解析到任何数据行。'
-    );
+    setRunMsg(`已载入 ${list.length} 行（来源：${label}），替换了之前的批量工作区。尚未检测，点击“开始批量检测”执行。`);
     setRunError('');
-  }, []);
+  }
 
-  const onFileChange = useCallback(
-    async (event) => {
-      const file = event.target.files && event.target.files[0];
-      if (!file) return;
-      setImporting(true);
-      setParseError('');
-      try {
-        const parsed = await parseImport(file);
-        applyParsed(parsed, parsed.fileName || file.name);
-      } catch (error) {
-        setParseError(`文件导入失败：${error && error.message ? error.message : String(error)}。当前批量工作区保持不变。`);
-        setRunMsg('');
-        setRunError('');
-      } finally {
-        setImporting(false);
-        if (fileRef.current) fileRef.current.value = '';
-      }
-    },
-    [applyParsed]
-  );
+  async function onFileChange(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setImporting(true);
+    setParseError('');
+    try {
+      const parsed = await parseImport(file);
+      applyParsed(parsed, parsed.fileName || file.name);
+    } catch (error) {
+      setParseError(`文件导入失败：${errorMessage(error)}。当前批量工作区保持不变。`);
+      setRunMsg('');
+      setRunError('');
+    } finally {
+      setImporting(false);
+      event.target.value = '';
+    }
+  }
 
-  const onImportPaste = useCallback(() => {
+  function onImportPaste() {
     setParseError('');
     const text = pasteText || '';
     if (!text.trim()) {
@@ -938,41 +765,39 @@ function BatchPanel({ baseForm, records, onPersist, onOpenRow, customStore }) {
       return;
     }
     try {
-      const parsed = parsePasted(text, {...emptyForm(), market: baseForm.market, language: baseForm.language, category: baseForm.category});
+      const parsed = parsePasted(text, {...DEFAULT_INPUT, market: baseForm.market, language: baseForm.language, category: baseForm.category});
       applyParsed(parsed, '粘贴输入');
     } catch (error) {
-      setParseError(`粘贴解析失败：${error && error.message ? error.message : String(error)}`);
+      setParseError(`粘贴解析失败：${errorMessage(error)}`);
     }
-  }, [pasteText, baseForm]);
+  }
 
-  const runBatch = useCallback(async () => {
-    if (rows.length === 0 || running || customStore.error) return;
-    const snapshot=structuredClone(customStore.set);
+  async function runBatch() {
+    if (rows.length === 0 || running || importing || customStore.error) return;
+    let check;
+    try {
+      check = prepareBatch(customStore.set);
+    } catch (error) {
+      setRunError(error.message);
+      return;
+    }
     setRunning(true);
     setRunError('');
     setRunMsg('批量检测执行中…');
-    const nextRows = [];
-    for (const row of rows) {
-      let result = null;
-      let runError = '';
+    const nextRows = rows.map(row => {
       try {
-        const inspectInput = { ...row.input };
-        result = inspect(inspectInput, snapshot);
-        if (row.error) {
-          runError = row.error;
-          result = { ...result, status: 'INVALID_INPUT', error: row.error, issues: [], counts: {review: 0, suggestion: 0},
-            coverage: result.coverage.map(c => ({...c, state: 'SKIPPED', reason: '导入行数据无效，未执行检查'})) };
-        }
+        return { ...row, result: check(row.input, row.error), runError: row.error };
       } catch (error) {
-        runError = row.error || (error && error.message ? error.message : String(error));
-        const failed = inspect({title: ''}, snapshot);
-        result = {...failed, title: row.input.title, input: {...row.input}, length: cpLength(row.input.title), error: `检测失败：${runError}`};
+        const runError = row.error || error?.message || String(error);
+        const result = check({ title: '' });
+        return { ...row, runError, result: { ...result, title: row.input.title, input: row.input,
+          length: cpLength(row.input.title), error: `检测失败：${runError}` } };
       }
-      nextRows.push({ ...row, result, runError });
-    }
-    const executedRecords = nextRows
-      .filter((row) => row.result)
-      .map((row) => ({...makeRecord(row.result, row.result.title, null, [], false, null), rowNumber: row.rowNumber}));
+    });
+    const executedRecords = nextRows.map(({ result, rowNumber }) => ({
+      ...makeRecord(result), rowNumber,
+    }));
+    await onPersist(executedRecords);
     setRows(nextRows);
     const invalidCount = nextRows.filter((row) => row.result && row.result.status === 'INVALID_INPUT').length;
     const failedCount = nextRows.filter((row) => row.runError).length;
@@ -983,13 +808,12 @@ function BatchPanel({ baseForm, records, onPersist, onOpenRow, customStore }) {
       setRunError(`有 ${failedCount} 行包含导入或执行错误，详情已保留在各行及导出结果中。`);
     }
     setRunning(false);
-    if (executedRecords.length > 0 && onPersist) onPersist(executedRecords);
-  }, [rows, running, onPersist, customStore]);
+  }
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return rows.filter((row) => {
-      const title = row.input && row.input.title ? row.input.title : '';
+      const title = row.input.title;
       if (q && !title.toLowerCase().includes(q)) return false;
       if (filter === 'review') return !!(row.result && (row.result.counts.review > 0 || row.result.status === 'INVALID_INPUT'));
       if (filter === 'clean') return !!(row.result && row.result.counts.review === 0 && row.result.status !== 'INVALID_INPUT');
@@ -1025,25 +849,33 @@ function BatchPanel({ baseForm, records, onPersist, onOpenRow, customStore }) {
   const allVisibleSelected =
     selectableVisible.length > 0 && selectableVisible.every((row) => selected.has(row.rowNumber));
 
-  const exportBatch = useCallback(
-    (mode) => {
-      const target = rows.filter(
-        (row) => row.result && (mode === 'all' || selected.has(row.rowNumber))
-      );
-      if (target.length === 0) {
-        setRunError('没有可导出的行：请先检测，或调整勾选。');
-        return;
-      }
-      try {
-        exportResults(target.map((row) => ({...records.find(r => r.result.id === row.result.id), rowNumber: row.rowNumber, result: row.result})));
-        setRunError('');
-        setRunMsg(`已导出 ${target.length} 行检查结果（CSV）。`);
-      } catch (error) {
-        setRunError(`导出失败：${error && error.message ? error.message : String(error)}`);
-      }
-    },
-    [rows, selected, records]
-  );
+  function exportBatch(mode) {
+    const target = rows.filter(
+      (row) => row.result && (mode === 'all' || selected.has(row.rowNumber))
+    );
+    if (target.length === 0) {
+      setRunError('没有可导出的行：请先检测，或调整勾选。');
+      return;
+    }
+    try {
+      exportResults(target.map((row) => ({...records.find(r => r.result.id === row.result.id), rowNumber: row.rowNumber, result: row.result})));
+      setRunError('');
+      setRunMsg(`已导出 ${target.length} 行检查结果（CSV）。`);
+    } catch (error) {
+      setRunError(`导出失败：${errorMessage(error)}`);
+    }
+  }
+
+  const Row = mobile ? BatchRowCard : BatchRowDesktop;
+  const rowItems = filtered.map(row => (
+    <Row
+      key={row.rowNumber}
+      row={row}
+      checked={selected.has(row.rowNumber)}
+      onToggle={toggleSelected}
+      onOpen={onOpenRow}
+    />
+  ));
 
   return (
     <div>
@@ -1056,12 +888,11 @@ function BatchPanel({ baseForm, records, onPersist, onOpenRow, customStore }) {
         <div className="batch-toolbar">
           <label className="file-label">
             <input
-              ref={fileRef}
               className="file-input"
               type="file"
               accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
               onChange={onFileChange}
-              disabled={importing}
+              disabled={importing || running}
             />
             {importing ? '解析文件中…' : '导入 CSV / XLSX'}
           </label>
@@ -1087,20 +918,20 @@ function BatchPanel({ baseForm, records, onPersist, onOpenRow, customStore }) {
           <p className="inline-note">粘贴使用单条页面所选范围：{MARKET_OPTIONS.find(o => o.value === baseForm.market)?.label} / {LANGUAGE_OPTIONS.find(o => o.value === baseForm.language)?.label}。商品事实需逐条补充，不沿用上一件商品的品牌和规格。</p>
         </div>
         <div className="btn-row" style={{ marginBottom: 16 }}>
-          <button type="button" className="btn btn-secondary" onClick={onImportPaste}>
+          <button type="button" className="btn btn-secondary" onClick={onImportPaste} disabled={running || importing}>
             导入粘贴标题（替换当前批次）
           </button>
         </div>
 
         <div className="btn-row">
-          <button type="button" className="btn" onClick={runBatch} disabled={rows.length === 0 || running || !!customStore.error}>
+          <button type="button" className="btn" onClick={runBatch} disabled={rows.length === 0 || running || importing || !!customStore.error}>
             {running ? '批量检测中…' : '开始批量检测'}
           </button>
           <button
             type="button"
             className="btn btn-secondary"
             onClick={() => exportBatch('all')}
-            disabled={totals.checked === 0}
+            disabled={running || totals.checked === 0}
           >
             导出全部结果
           </button>
@@ -1108,7 +939,7 @@ function BatchPanel({ baseForm, records, onPersist, onOpenRow, customStore }) {
             type="button"
             className="btn btn-secondary"
             onClick={() => exportBatch('selected')}
-            disabled={totals.selected === 0}
+            disabled={running || totals.selected === 0}
           >
             导出勾选结果（{totals.selected}）
           </button>
@@ -1170,65 +1001,47 @@ function BatchPanel({ baseForm, records, onPersist, onOpenRow, customStore }) {
             </span>
           </div>
 
-          <div className="table-wrap table-desktop">
-            <table className="data">
-              <thead>
-                <tr>
-                  <th scope="col">
-                    <input
-                      type="checkbox"
-                      aria-label="全选当前显示且已检测的行"
-                      checked={allVisibleSelected}
-                      onChange={(event) => {
-                        const next = new Set(selected);
-                        selectableVisible.forEach((row) => {
-                          if (event.target.checked) next.add(row.rowNumber);
-                          else next.delete(row.rowNumber);
-                        });
-                        setSelected(next);
-                      }}
-                      disabled={selectableVisible.length === 0}
-                    />
-                  </th>
-                  <th scope="col" className="num">
-                    行号
-                  </th>
-                  <th scope="col">标题</th>
-                  <th scope="col">状态</th>
-                  <th scope="col" className="num">
-                    待核验
-                  </th>
-                  <th scope="col" className="num">
-                    建议
-                  </th>
-                  <th scope="col">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((row) => (
-                  <BatchRowDesktop
-                    key={row.rowNumber}
-                    row={row}
-                    checked={selected.has(row.rowNumber)}
-                    onToggle={toggleSelected}
-                    onOpen={onOpenRow}
-                  />
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="row-cards">
-            {filtered.map((row) => (
-              <BatchRowCard
-                key={row.rowNumber}
-                row={row}
-                checked={selected.has(row.rowNumber)}
-                onToggle={toggleSelected}
-                onOpen={onOpenRow}
-              />
-            ))}
-          </div>
+          {mobile ? (
+            <div className="row-cards">{rowItems}</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th scope="col">
+                      <input
+                        type="checkbox"
+                        aria-label="全选当前显示且已检测的行"
+                        checked={allVisibleSelected}
+                        onChange={(event) => {
+                          const next = new Set(selected);
+                          selectableVisible.forEach((row) => {
+                            if (event.target.checked) next.add(row.rowNumber);
+                            else next.delete(row.rowNumber);
+                          });
+                          setSelected(next);
+                        }}
+                        disabled={selectableVisible.length === 0}
+                      />
+                    </th>
+                    <th scope="col" className="num">
+                      行号
+                    </th>
+                    <th scope="col">标题</th>
+                    <th scope="col">状态</th>
+                    <th scope="col" className="num">
+                      待核验
+                    </th>
+                    <th scope="col" className="num">
+                      建议
+                    </th>
+                    <th scope="col">操作</th>
+                  </tr>
+                </thead>
+                <tbody>{rowItems}</tbody>
+              </table>
+            </div>
+          )}
         </section>
       ) : (
         <section className="panel">
@@ -1243,13 +1056,7 @@ function BatchPanel({ baseForm, records, onPersist, onOpenRow, customStore }) {
 }
 
 function BatchRowStatus({ row }) {
-  if (!row.result) return <Badge tone="neutral">尚未检测</Badge>;
-  if (row.result.status === 'INVALID_INPUT') return <Badge tone="ink">输入无效</Badge>;
-  return (
-    <Badge tone="review" dot>
-      草稿 · 待人工核验
-    </Badge>
-  );
+  return row.result ? <StatusPill status={row.result.status} /> : <Badge tone="neutral">尚未检测</Badge>;
 }
 
 function BatchRowCheck({ row, checked, onToggle }) {
@@ -1283,7 +1090,7 @@ function BatchRowError({ row }) {
   return <p className="inline-note" style={{ margin: 0 }}>行错误：{error}</p>;
 }
 
-function BatchRowDesktop({ row, checked, onToggle, onOpen }) {
+const BatchRowDesktop = React.memo(function BatchRowDesktop({ row, checked, onToggle, onOpen }) {
   return (
     <tr>
       <td>
@@ -1305,9 +1112,9 @@ function BatchRowDesktop({ row, checked, onToggle, onOpen }) {
       </td>
     </tr>
   );
-}
+});
 
-function BatchRowCard({ row, checked, onToggle, onOpen }) {
+const BatchRowCard = React.memo(function BatchRowCard({ row, checked, onToggle, onOpen }) {
   return (
     <div className="row-card">
       <div className="row-card-top">
@@ -1327,7 +1134,7 @@ function BatchRowCard({ row, checked, onToggle, onOpen }) {
       </div>
     </div>
   );
-}
+});
 
 /* ================= 检查历史 ================= */
 
@@ -1341,20 +1148,15 @@ function HistoryPanel({ records, storageMsg, onOpenRecord, onExport }) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
 
-  const sorted = useMemo(
-    () =>
-      [...records].sort((a, b) => {
-        const ta = a.result && a.result.createdAt ? Date.parse(a.result.createdAt) : 0;
-        const tb = b.result && b.result.createdAt ? Date.parse(b.result.createdAt) : 0;
-        return (tb || 0) - (ta || 0);
-      }),
-    [records]
-  );
+  const sorted = useMemo(() => {
+    const time = record => Date.parse(record.result.createdAt) || 0;
+    return [...records].sort((a, b) => time(b) - time(a));
+  }, [records]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return sorted.filter((record) => {
-      const title = record.result && record.result.title ? record.result.title : '';
+      const title = record.result.title;
       if (q && !title.toLowerCase().includes(q)) return false;
       if (filter === 'reviewed') return Boolean(record.reviewed);
       if (filter === 'unreviewed') return !record.reviewed;
@@ -1446,10 +1248,8 @@ function HistoryPanel({ records, storageMsg, onOpenRecord, onExport }) {
               {record.result.error ? <p className="inline-note">输入无效：{record.result.error}</p> : null}
               <div className="history-meta">
                 <span>{formatTime(record.result.createdAt)}</span>
-                <span>
-                  待核验 {record.result.counts.review} · 建议 {record.result.counts.suggestion}
-                </span>
-                <span>{record.result.length} 字符</span>
+                <span>{`待核验 ${record.result.counts.review} · 建议 ${record.result.counts.suggestion}`}</span>
+                <span>{record.result.length + ' 字符'}</span>
                 {record.candidateResult ? (
                   <span>
                     候选已复检：待核验 {record.candidateResult.counts.review} · 建议{' '}
@@ -1459,15 +1259,10 @@ function HistoryPanel({ records, storageMsg, onOpenRecord, onExport }) {
                   <span>候选未复检</span>
                 ) : null}
               </div>
-              <div className="btn-row">
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => onOpenRecord(record)}
-                >
-                  查看
-                </button>
-              </div>
+              <button type="button" className="btn btn-secondary btn-sm"
+                style={{alignSelf: 'flex-start'}} onClick={() => onOpenRecord(record)}>
+                查看
+              </button>
             </article>
           ))}
         </div>
@@ -1574,26 +1369,14 @@ function RulesPanel({customStore,onWrite,onReload,onReset}) {
           词典随规则包版本 <span className="mono">{RULE_VERSION}</span> 保存，命中仅作为草稿检查线索，不构成平台处罚判定。
         </p>
         <div className="lex-columns">
-          <div>
-            <p className="field-label">营销 / 主观短语（{(LEXICON.promotions || []).length} 条）</p>
-            <div className="lex-list">
-              {(LEXICON.promotions || []).map((word) => (
-                <span className="lex-chip" key={word}>
-                  {word}
-                </span>
-              ))}
+          {[['营销 / 主观短语', LEXICON.promotions], ['缩写例外', LEXICON.abbreviations]].map(([label, words]) => (
+            <div key={label}>
+              <p className="field-label">{label}（{words.length} 条）</p>
+              <div className="lex-list">
+                {words.map(word => <span className="lex-chip" key={word}>{word}</span>)}
+              </div>
             </div>
-          </div>
-          <div>
-            <p className="field-label">缩写例外（{(LEXICON.abbreviations || []).length} 条）</p>
-            <div className="lex-list">
-              {(LEXICON.abbreviations || []).map((word) => (
-                <span className="lex-chip" key={word}>
-                  {word}
-                </span>
-              ))}
-            </div>
-          </div>
+          ))}
         </div>
       </section>
     </div>
@@ -1608,7 +1391,7 @@ const NAV_ITEMS = [
   { id: 'rules', label: '规则与词库' },
 ];
 
-function makeRecord(result, candidate, candidateResult, checkedIds, reviewed, reviewedAt) {
+function makeRecord(result, candidate = result.title, candidateResult, checkedIds, reviewed, reviewedAt) {
   return {
     input: result.input,
     result,
@@ -1623,8 +1406,9 @@ function makeRecord(result, candidate, candidateResult, checkedIds, reviewed, re
 export default function App() {
   const [view, setView] = useState('workbench');
   const [tab, setTab] = useState('single');
+  const [batchOpened, setBatchOpened] = useState(false);
 
-  const [form, setForm] = useState(emptyForm);
+  const [form, setForm] = useState(DEFAULT_INPUT);
   const [result, setResult] = useState(null);
   const [candidate, setCandidate] = useState('');
   const [candidateResult, setCandidateResult] = useState(null);
@@ -1634,166 +1418,119 @@ export default function App() {
   const [fromRow, setFromRow] = useState(null);
 
   const [checking, setChecking] = useState(false);
-  const [rechecking, setRechecking] = useState(false);
+  const pendingCheck = useRef(null);
   const [engineError, setEngineError] = useState('');
-  const [copyMsg, setCopyMsg] = useState('');
   const [liveMsg, setLiveMsg] = useState('');
 
-  const [records, setRecords] = useState([]);
-  const [storageMsg, setStorageMsg] = useState('');
+  const [history] = useState(openHistory);
+  const [records, setRecords] = useState(history.records);
+  const [storageMsg, setStorageMsg] = useState(history.error);
   const [customStore,setCustomStore]=useState(readCustom);
   const reloadCustom=useCallback(()=>setCustomStore(readCustom()),[]);
   const writeRules=useCallback(async (expected,rules,builtinDisabled)=>{const response=await writeCustom(expected,rules,builtinDisabled);if(response.set){setCustomStore(response);setCheckedIds([]);}return response;},[]);
-  useEffect(()=>{const listener=e=>{if(e.key===null || e.key==='tk-title-inspector.custom-rules.v1'){setCustomStore(readCustom());setCheckedIds([]);}};window.addEventListener('storage',listener);return ()=>window.removeEventListener('storage',listener);},[]);
-  const recordsRef = useRef([]);
+  useEffect(()=>{const listener=e=>{if(e.key===null || e.key===CUSTOM_KEY){setCustomStore(readCustom());setCheckedIds([]);}};window.addEventListener('storage',listener);return ()=>window.removeEventListener('storage',listener);},[]);
+  async function persist(changes) {
+    const error = await history.commit(changes);
+    setRecords(history.records);
+    setStorageMsg(error);
+    return error;
+  }
 
-  useEffect(() => {
-    const loaded = loadHistory();
-    const list = loaded && Array.isArray(loaded.records) ? loaded.records : [];
-    setRecords(list);
-    recordsRef.current = list;
-    if (loaded && loaded.error) setStorageMsg(`历史读取失败：${loaded.error}（当前会话新记录仍会保留在内存中）`);
-  }, []);
-
-  const persistRecord = useCallback((record) => {
-    const existing = recordsRef.current.find(r => r.result.id === record.result.id);
-    const next = upsertRecord(recordsRef.current, {...existing, ...record});
-    recordsRef.current = next;
-    setRecords(next);
-    const save = saveHistory(next);
-    if (!save || save.ok !== true) {
-      setStorageMsg(`历史保存失败：${(save && save.error) || '未知错误'}。记录已保留在当前页面内存中，刷新会丢失。`);
-    } else {
-      setStorageMsg('');
-    }
-  }, []);
-
-  const persistMany = useCallback((recordList) => {
-    let next = recordsRef.current;
-    for (const record of recordList) next = upsertRecord(next, record);
-    recordsRef.current = next;
-    setRecords(next);
-    const save = saveHistory(next);
-    if (!save || save.ok !== true) {
-      setStorageMsg(`历史保存失败：${(save && save.error) || '未知错误'}。记录已保留在当前页面内存中，刷新会丢失。`);
-    } else {
-      setStorageMsg('');
-    }
-  }, []);
-
-  const handleFormChange = useCallback((key, value) => {
-    setForm((current) => ({ ...current, [key]: value }));
-    setCandidateResult(null);
+  function clearReview(nextResult = null) {
+    setCandidateResult(nextResult);
     setCheckedIds([]);
     setReviewed(false);
     setReviewedAt(null);
-  }, []);
+  }
 
-  const loadSample = useCallback(() => {
+  function handleFormChange(key, value) {
+    cancelDisplay();
+    setForm((current) => ({ ...current, [key]: value }));
+    clearReview();
+  }
+
+  function loadSample() {
+    cancelDisplay();
     setEngineError('');
-    setForm(sampleForm());
+    setForm(SAMPLE_INPUT);
     setLiveMsg('已填入示例：仅为体验流程的演示资料，不代表真实商品事实。');
-  }, []);
+  }
 
-  const clearForm = useCallback(() => {
+  function clearForm() {
+    cancelDisplay();
     setEngineError('');
-    setForm(emptyForm());
+    setForm(DEFAULT_INPUT);
     setLiveMsg('已清空输入。');
+  }
+
+  // Show progress only when saving spans a frame. An older completion must
+  // never replace an edit or a history item opened while waiting for the lock.
+  const cancelDisplay = useCallback(() => {
+    if (pendingCheck.current === null) return;
+    cancelAnimationFrame(pendingCheck.current);
+    pendingCheck.current = null;
+    setChecking(false);
   }, []);
 
-  const runCheck = useCallback(() => {
-    setEngineError('');
-    if(customStore.error){setEngineError('本机规则配置损坏，请先在规则页备份并恢复。');return;}
-    setChecking(true);
-    setFromRow(null);
+  async function runCheck(recheck) {
+    if (pendingCheck.current !== null || customStore.error) return;
+    if (recheck && (!result || !candidate)) return;
+    if (recheck && (result.ruleVersion !== RULE_VERSION || result.customRuleVersion !== customStore.set.version)) {
+      setEngineError('规则已更新，请先重新检测原标题，再检测修改稿。');
+      return;
+    }
+    const frame = requestAnimationFrame(() => setChecking(true));
+    pendingCheck.current = frame;
     try {
-      const input = buildInput(form);
-      const checkResult = inspect(input, customStore.set);
-      setResult(checkResult);
-      const nextCandidate = result && result.title === checkResult.title ? candidate : checkResult.title;
-      setCandidate(nextCandidate);
-      setCandidateResult(null);
-      setCheckedIds([]);
-      setReviewed(false);
-      setReviewedAt(null);
-      setLiveMsg(
-        checkResult.status === 'INVALID_INPUT'
-          ? '检测未执行：输入无效。'
-          : `检测完成：待核验 ${checkResult.counts.review} 项，建议 ${checkResult.counts.suggestion} 条。结果为待人工核验的草稿。`
-      );
-      persistRecord(makeRecord(checkResult, nextCandidate, null, [], false, null));
+      const next = inspect(recheck ? { ...result.input, title: candidate } : form, customStore.set);
+      const text = (recheck || result?.title === next.title) ? candidate : next.title;
+      const record = recheck ? makeRecord(result, text, next) : makeRecord(next, text);
+      await persist([record]);
+      if (pendingCheck.current !== frame) return;
+      setEngineError('');
+      if (!recheck) {
+        setFromRow(null);
+        setResult(next);
+        setCandidate(text);
+      }
+      clearReview(record.candidateResult);
+      const counts = `待核验 ${next.counts.review} 项，建议 ${next.counts.suggestion} 条。`;
+      if (recheck) setLiveMsg(next.error ? '候选输入无效，请修改后重试。' : '候选复检完成：' + counts);
+      else setLiveMsg(next.error ? '检测未执行：输入无效。' : '检测完成：' + counts + '结果为待人工核验的草稿。');
     } catch (error) {
-      setEngineError(`检测失败：${error && error.message ? error.message : String(error)}`);
+      setEngineError((recheck ? '候选复检失败：' : '检测失败：') + errorMessage(error));
       setLiveMsg('检测失败，未生成结果。');
     } finally {
-      setChecking(false);
+      if (pendingCheck.current === frame) cancelDisplay();
     }
-  }, [form, persistRecord, customStore, result, candidate]);
+  }
 
-  const handleCandidateChange = useCallback(
-    (value) => {
-      setCandidate(value);
-      // 候选变化后，旧复检结果、复核勾选与复核状态一律作废。
-      if (!candidateResult || candidateResult.title !== value) {
-        setCandidateResult(null);
-        setCheckedIds([]);
-        setReviewed(false);
-        setReviewedAt(null);
-      }
-    },
-    [candidateResult]
-  );
+  function handleCandidateChange(value) {
+    cancelDisplay();
+    setCandidate(value);
+    // 候选变化后，旧复检结果、复核勾选与复核状态一律作废。
+    if (!candidateResult || candidateResult.title !== value) {
+      clearReview();
+    }
+  }
 
-  const tidySpaces = useCallback(() => {
+  function tidySpaces() {
     if (!candidate) return;
-    let next = candidate;
-    try {
-      next = suggestFormatting(candidate);
-    } catch {
-      next = candidate;
-    }
+    const next = suggestFormatting(candidate);
     if (next === candidate) {
       setLiveMsg('空格已规范，无需整理。');
       return;
     }
-    setCandidate(next);
-    setCandidateResult(null);
-    setCheckedIds([]);
-    setReviewed(false);
-    setReviewedAt(null);
+    handleCandidateChange(next);
     setLiveMsg('已整理候选空格（仅去除首尾与合并连续空格，不删词、不改大小写），需检测修改后的标题。');
-  }, [candidate]);
+  }
 
-  const recheckCandidate = useCallback(() => {
-    if (!result || !candidate || customStore.error) return;
-    if (result.ruleVersion !== RULE_VERSION || result.customRuleVersion !== customStore.set.version) {setEngineError('规则已更新，请先重新检测原标题，再检测修改稿。');return;}
-    setRechecking(true);
-    try {
-      const input = { ...(result.input || buildInput(form)), title: candidate };
-      const nextResult = inspect(input, customStore.set);
-      setCandidateResult(nextResult);
-      setCheckedIds([]);
-      setReviewed(false);
-      setReviewedAt(null);
-      setLiveMsg(
-        nextResult.status === 'INVALID_INPUT'
-          ? '候选输入无效，请修改后重试。'
-          : `候选复检完成：待核验 ${nextResult.counts.review} 项，建议 ${nextResult.counts.suggestion} 条。`
-      );
-      persistRecord(makeRecord(result, candidate, nextResult, [], false, null));
-    } catch (error) {
-      setEngineError(`候选复检失败：${error && error.message ? error.message : String(error)}`);
-    } finally {
-      setRechecking(false);
-    }
-  }, [result, candidate, form, persistRecord, customStore]);
-
-  const toggleChecked = useCallback((id, checked) => {
+  function toggleChecked(id, checked) {
     setCheckedIds((current) => (checked ? [...current, id] : current.filter((item) => item !== id)));
-  }, []);
+  }
 
-  const recordReview = useCallback(() => {
-    if (!result) return;
+  async function recordReview() {
+    if (!result || pendingCheck.current !== null) return;
     const eligible = !customStore.error && canRecordReview({ result, candidateResult, candidate, checkedIds, currentCustomVersion:customStore.set.version });
     if (!eligible) {
       setLiveMsg('尚不满足记录人工复核的条件。');
@@ -1802,66 +1539,50 @@ export default function App() {
     const now = new Date().toISOString();
     setReviewed(true);
     setReviewedAt(now);
-    setLiveMsg('已记录人工复核（草稿记录，不等于正式采用或平台审核通过）。');
-    persistRecord(makeRecord(result, candidate, candidateResult, checkedIds, true, now));
-  }, [result, candidateResult, candidate, checkedIds, persistRecord, customStore]);
+    const error = await persist([makeRecord(result, candidate, candidateResult, checkedIds, true, now)]);
+    setLiveMsg(error || '已记录人工复核（草稿记录，不等于正式采用或平台审核通过）。');
+  }
 
-  const handleCopy = useCallback((ok) => {
-    setCopyMsg(ok ? '候选文本已复制。' : '复制失败。');
-    setLiveMsg(ok ? '候选文本已复制。' : '复制失败，请手动选择文本复制。');
-  }, []);
-
-  const openBatchRow = useCallback((row) => {
-    if (!row || !row.result) return;
-    const saved = recordsRef.current.find(r => r.result.id === row.result.id);
-    setForm(formFromInput(row.result.input));
-    setResult(row.result);
-    setCandidate(saved?.candidate ?? row.result.title);
-    setCandidateResult(saved?.candidateResult || null);
-    setCheckedIds(saved?.checkedIds || []);
-    setReviewed(Boolean(saved?.reviewed));
-    setReviewedAt(saved?.reviewedAt || null);
-    setFromRow(row.rowNumber);
-    setTab('single');
-    setView('workbench');
-    setLiveMsg(`已打开批量第 ${row.rowNumber} 行的检测结果（未重新检测，未新建记录）。`);
-  }, []);
-
-  const openHistoryRecord = useCallback((record) => {
+  const openRecord = useCallback((record, fromBatch = false) => {
+    cancelDisplay();
     if (!record || !record.result) return;
-    const input = record.result.input || record.input;
-    setForm(formFromInput(input));
+    setForm(formFromInput(record.result.input));
     setResult(record.result);
-    setCandidate(record.candidate !== undefined ? record.candidate : record.result.title);
+    setCandidate(record.candidate ?? record.result.title);
     setCandidateResult(record.candidateResult || null);
-    setCheckedIds(Array.isArray(record.checkedIds) ? record.checkedIds : []);
+    setCheckedIds(record.checkedIds ?? []);
     setReviewed(Boolean(record.reviewed));
     setReviewedAt(record.reviewedAt || null);
     setFromRow(record.rowNumber ?? null);
     setTab('single');
     setView('workbench');
-    setLiveMsg('已载入历史快照；浏览不会修改原记录。');
-  }, []);
+    setLiveMsg(fromBatch
+      ? `已打开批量第 ${record.rowNumber} 行的检测结果（未重新检测，未新建记录）。`
+      : '已载入历史快照；浏览不会修改原记录。');
+  }, [cancelDisplay]);
 
-  const exportHistory = useCallback((list, label) => {
+  const openBatchRow = useCallback(row => {
+    openRecord(history.records.find(r => r.result.id === row.result.id), true);
+  }, [history, openRecord]);
+
+  function exportHistory(list, label) {
     if (!list || list.length === 0) return;
     try {
       exportResults(list, `tk标题检查-历史-${label}-${new Date().toISOString().slice(0, 10)}.csv`);
       setLiveMsg(`已导出 ${label}历史 ${list.length} 条（CSV）。`);
     } catch (error) {
-      setStorageMsg(`历史导出失败：${error && error.message ? error.message : String(error)}`);
+      setStorageMsg(`历史导出失败：${errorMessage(error)}`);
     }
-  }, []);
+  }
 
-  const currentInput = useMemo(() => buildInput(form), [form]);
-  const stale = Boolean(result) && !sameInput(currentInput, result.input);
+  const stale = result && INPUT_FIELDS.some(key => form[key] !== result.input[key]);
 
   const singleArea = (
     <div className="workbench-grid">
       <InputPanel
         form={form}
         onFormChange={handleFormChange}
-        onCheck={runCheck}
+        onCheck={() => runCheck(false)}
         onSample={loadSample}
         onClear={clearForm}
         checking={checking}
@@ -1885,7 +1606,7 @@ export default function App() {
               <span className="stale-strong">输入已修改，请重新检测</span>
               上一次的检测结果与快照已过期并隐藏，避免新旧结论混用。
               <div className="btn-row" style={{ marginTop: 12 }}>
-                <button type="button" className="btn" onClick={runCheck} disabled={checking || cpLength(form.title) === 0}>
+                <button type="button" className="btn" onClick={() => runCheck(false)} disabled={checking || customStore.error || !form.title}>
                   {checking ? '检测中…' : '立即重新检测'}
                 </button>
               </div>
@@ -1907,10 +1628,8 @@ export default function App() {
               reviewedAt={reviewedAt}
               onCandidateChange={handleCandidateChange}
               onTidySpaces={tidySpaces}
-              onRecheck={recheckCandidate}
-              onCopy={handleCopy}
-              copyMsg={copyMsg}
-              rechecking={rechecking}
+              onRecheck={() => runCheck(true)}
+              rechecking={checking}
               onToggleCheck={toggleChecked}
               onRecordReview={recordReview}
               currentCustomVersion={customStore.error ? null : customStore.set.version}
@@ -1921,6 +1640,17 @@ export default function App() {
     </div>
   );
 
+  const navigation = NAV_ITEMS.map(item => (
+    <button
+      key={item.id}
+      type="button"
+      aria-current={view === item.id ? 'page' : undefined}
+      onClick={() => setView(item.id)}
+    >
+      {item.label}
+    </button>
+  ));
+
   return (
     <>
       <header className="topbar">
@@ -1930,16 +1660,7 @@ export default function App() {
             <span className="version-tag">本地试用版</span>
           </div>
           <nav className="top-nav" aria-label="主导航">
-            {NAV_ITEMS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={view === item.id ? 'page' : undefined}
-                onClick={() => setView(item.id)}
-              >
-                {item.label}
-              </button>
-            ))}
+            {navigation}
           </nav>
           <span className="topbar-note">数据仅存本机浏览器</span>
         </div>
@@ -1973,14 +1694,14 @@ export default function App() {
                 type="button"
                 role="tab"
                 aria-selected={tab === 'batch'}
-                onClick={() => setTab('batch')}
+                onClick={() => { setBatchOpened(true); setTab('batch'); }}
               >
                 批量检测
               </button>
             </div>
             <div hidden={tab !== 'single'}>{singleArea}</div>
             <div hidden={tab !== 'batch'}>
-              <BatchPanel baseForm={form} records={records} onPersist={persistMany} onOpenRow={openBatchRow} customStore={customStore} />
+              {batchOpened && <BatchPanel baseForm={form} records={records} onPersist={persist} onOpenRow={openBatchRow} customStore={customStore} />}
             </div>
         </div>
 
@@ -1991,7 +1712,7 @@ export default function App() {
               <span className="version-tag">{records.length} 条记录</span>
             </div>
             <p className="page-sub">历史按检测时间倒序展示；“查看”会按当时快照恢复输入、候选与复核勾选状态。</p>
-            <HistoryPanel records={records} storageMsg={storageMsg} onOpenRecord={openHistoryRecord} onExport={exportHistory} />
+            <HistoryPanel records={records} storageMsg={storageMsg} onOpenRecord={openRecord} onExport={exportHistory} />
           </>
         ) : null}
 
@@ -2017,16 +1738,7 @@ export default function App() {
       </footer>
 
       <nav className="bottom-nav" aria-label="移动端主导航">
-        {NAV_ITEMS.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            aria-current={view === item.id ? 'page' : undefined}
-            onClick={() => setView(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
+        {navigation}
       </nav>
     </>
   );

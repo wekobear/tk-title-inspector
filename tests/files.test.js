@@ -35,3 +35,12 @@ test('XLSX preflight refuses formulas, external relationships and multiple sheet
   assert.throws(()=>preflightXlsx(zip({},'<sheet/><sheet/>')),/一个工作表/);
   assert.throws(()=>preflightXlsx(new Uint8Array([1,2,3])));
 });
+test('limits count non-empty records and never mask a later CSV syntax error',()=>{
+  const lines='title\n'+'Bike\n'.repeat(101);
+  assert.throws(()=>parseCSV(lines+'"unfinished'),/格式错误/);
+  const gap='\r\n'.repeat(2500);
+  assert.deepEqual(parseCSV('title\r\nBike'+gap+'Bike').rows.map(r=>r.rowNumber),[2,2502]);
+  assert.deepEqual(parsePasted('Bike'+gap+' \nBike\rBike').rows.map(r=>r.rowNumber),[1,2501,2502,2503]);
+  assert.equal(parseCSV('title\n'+'🚲'.repeat(5000)).rows[0].error,null);
+  assert.match(parseCSV('title\n'+'🚲'.repeat(5001)).rows[0].error,/5000/);
+});

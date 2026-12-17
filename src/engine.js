@@ -1,4 +1,4 @@
-import { EMPTY_SET, validateSet, evaluateRule } from './custom-rules.js';
+import { EMPTY_SET, validateSet, evaluateRule, codePointLength, matchingText } from './custom-rules.js';
 export const RULE_VERSION = 'US-draft-2026.11.03';
 const policy = 'https://seller-us.tiktok.com/university/essay?knowledge_id=3196690250417921';
 const guide = 'https://seller-us.tiktok.com/university/essay?knowledge_id=7073362639816491';
@@ -20,23 +20,25 @@ export const RULES = defs.map(([id,name,sourceType,sourceUrl,description,mode]) 
 export const LEXICON = {promotions:['best seller','bestseller','trending item','free shipping','new release','low stock','100% satisfaction guaranteed','TikTok exclusive'],abbreviations:['LCD','LED','USB','HD','HDMI','DC','AC','ABS','PVC','UV','RGB','MP3','MP4','IPX4','IPX5','IPX6','IPX7']};
 export const DEFAULT_INPUT = {title:'',market:'US',language:'en',category:'fitness',brandStatus:'unknown',brand:'',productType:'',features:'',factsSource:'',factsComplete:false};
 export const SAMPLE_INPUT = {...DEFAULT_INPUT,title:'MERACH  Indoor Cycling Bike with LCD Display | BEST SELLER',brandStatus:'branded',brand:'MERACH',productType:'Indoor Cycling Bike',features:'LCD Display',factsSource:'演示资料，仅用于体验'};
-const cpLen = s => Array.from(s).length;
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 const hasScope = x => x.market==='US' && x.language==='en';
 const hasCategory = x => ['fitness','other'].includes(x.category);
 const uuid = () => globalThis.crypto.randomUUID();
-// NFC matching with grapheme-aware mapping back to the original code-point offsets.
-function matchingText(title) {
-  let text='', map=[], offset=0;
-  for (const {segment} of new Intl.Segmenter('en',{granularity:'grapheme'}).segment(title)) {
-    const normalized=segment.normalize('NFC'), end=offset+cpLen(segment);
-    for(let i=0;i<normalized.length;i++) map.push([offset,end]);
-    text+=normalized; offset=end;
-  }
-  return {text,map};
-}
 function matches(model, pattern) {
-  return [...model.text.matchAll(pattern)].map(m=>({value:m[0],span:[model.map[m.index]?.[0]??0,model.map[m.index+m[0].length-1]?.[1]??0]}));
+  return Array.from(model.text.matchAll(pattern), m=>({value:m[0],span:model.span(m.index,m[0].length)}));
+}
+function linkMatches(model) {
+  // Only the first character of an email's local part can start the next hit.
+  // Restart at the end of each hit so adjacent addresses still match.
+  const pattern=/(?:https?:\/\/|www\.)\S+|(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-z]{2,}/iu;
+  const hits=[];
+  let offset=0, match;
+  while((match=pattern.exec(model.text.slice(offset)))) {
+    offset+=match.index;
+    hits.push({span:model.span(offset,match[0].length)});
+    offset+=match[0].length;
+  }
+  return hits;
 }
 function phrasePattern(s, insensitive=true) {return new RegExp(`(?<![\\p{L}\\p{N}])${esc(s.normalize('NFC'))}(?![\\p{L}\\p{N}])`,insensitive?'giu':'gu');}
 function missingFacts(x) {
@@ -50,14 +52,26 @@ function missingFacts(x) {
   if(!x.factsComplete) list.push('未确认已提供完整商品事实');
   return list;
 }
+function checkedRules(set) {
+  if (!validateSet(set)) throw new Error('自定义规则集无效');
+  return set;
+}
 export function inspect(data={}, customRuleSet=EMPTY_SET) {
-  if (!validateSet(customRuleSet)) throw new Error('自定义规则集无效');
+  return inspectRow(data,checkedRules(customRuleSet));
+}
+export function prepareBatch(customRuleSet=EMPTY_SET) {
+  const snapshot=checkedRules(structuredClone(customRuleSet));
+  return (data,importError)=>inspectRow(data,snapshot,importError);
+}
+function inspectRow(data,customRuleSet,importError='') {
   const x={...DEFAULT_INPUT,...data};
   for(const key of ['title','market','language','category','brandStatus','brand','productType','features','factsSource']) x[key]=typeof x[key]==='string'?x[key]:'';
   x.factsComplete=x.factsComplete===true;
-  const length=cpLen(x.title), issues=[], coverage=[];
-  const error=!x.title.trim()?'标题不能为空':length>5000?'标题超过本工具5000字符保护上限（不是平台限制）':!['unknown','branded','unbranded'].includes(x.brandStatus)?'品牌状态无效':null;
-  const model=matchingText(x.title);
+  const length=codePointLength(x.title), issues=[], coverage=[];
+  const error=importError || (!x.title.trim()?'标题不能为空':length>5000?'标题超过本工具5000字符保护上限（不是平台限制）':!['unknown','branded','unbranded'].includes(x.brandStatus)?'品牌状态无效':null);
+  const skipReason=importError?'导入行数据无效，未执行检查':'输入无效';
+  const model=error?null:matchingText(x.title);
+  const context={length};
   const add=(id,severity,message,hits=[])=>{
     const r=RULES.find(r=>r.id===id);
     issues.push({id:`${id}-${issues.length}`,ruleId:id,name:r.name,severity,message,spans:hits.map(h=>h.span),sourceType:r.sourceType,sourceTitle:r.sourceTitle,sourceUrl:r.sourceUrl});
@@ -65,7 +79,7 @@ export function inspect(data={}, customRuleSet=EMPTY_SET) {
   for(const rule of RULES) {
     const c={ruleId:rule.id,name:rule.name,state:'EXECUTED',reason:'已执行当前版本的有限匹配'};
     coverage.push(c);
-    if(error){c.state='SKIPPED';c.reason='输入无效';continue;}
+    if(error){c.state='SKIPPED';c.reason=skipReason;continue;}
     if(rule.mode==='disabled'){c.state='DISABLED';c.reason=rule.description;continue;}
     if((customRuleSet.builtinDisabled ?? []).includes(rule.id)){c.state='DISABLED';c.reason='用户已停用此内置规则';continue;}
     if(rule.id!=='T07'&&!hasScope(x)){c.state='SKIPPED';c.reason='当前市场或语言不在研究规则范围内';continue;}
@@ -78,7 +92,7 @@ export function inspect(data={}, customRuleSet=EMPTY_SET) {
         if(hits.length)add(rule.id,'REVIEW','发现促销或主观表述，请按官方政策核验并修改；不自动删除商品事实。',hits);
         const claims=matches(model,/(?<![\p{L}\p{N}])(?:FDA\s+approved|cure[sd]?|guaranteed\s+weight\s+loss)(?![\p{L}\p{N}])/giu);
         if(claims.length)add(rule.id,'REVIEW','发现认证或效果声明，请人工核验依据及市场适用性。',claims);
-        const links=matches(model,/(?:https?:\/\/|www\.)\S+|[\w.+-]+@[\w.-]+\.[a-z]{2,}/giu);
+        const links=linkMatches(model);
         if(links.length)add(rule.id,'REVIEW','发现网址或邮箱，请检查是否包含站外引流信息。',links);
         break;
       }
@@ -105,7 +119,13 @@ export function inspect(data={}, customRuleSet=EMPTY_SET) {
       case 'T08': {
         const ignore=new Set(['a','an','the','and','or','of','for','to','with','in','on','at','by',...x.brand.toLowerCase().split(/\s+/),...LEXICON.abbreviations.map(s=>s.toLowerCase())]);
         const groups=new Map();
-        for(const h of matches(model,/\p{L}[\p{L}\p{N}]*/gu)) {const key=h.value.toLowerCase();if(!ignore.has(key)&&key.length>1)groups.set(key,[...(groups.get(key)||[]),h]);}
+        for(const h of matches(model,/\p{L}[\p{L}\p{N}]*/gu)) {
+          const key=h.value.toLowerCase();
+          if(ignore.has(key)||key.length<=1)continue;
+          const group=groups.get(key);
+          if(group)group.push(h);
+          else groups.set(key,[h]);
+        }
         const repeated=[...groups.values()].filter(g=>g.length>=3).flat();
         if(repeated.length)add(rule.id,'SUGGESTION','非停用词重复3次或以上，建议检查冗余（内部启发式，非平台阈值）。',repeated);break;
       }
@@ -126,7 +146,7 @@ export function inspect(data={}, customRuleSet=EMPTY_SET) {
     }
   }
   for (const rule of customRuleSet.rules) {
-    const outcome=error?{state:'SKIPPED',reason:'输入无效'}:!rule.enabled?{state:'DISABLED',reason:'规则已停用'}:evaluateRule(rule,x);
+    const outcome=error?{state:'SKIPPED',reason:skipReason}:!rule.enabled?{state:'DISABLED',reason:'规则已停用'}:evaluateRule(rule,x,context);
     coverage.push({ruleId:rule.id,name:rule.name,state:outcome.state,reason:outcome.reason||'已执行自定义规则',sourceType:'CUSTOM',revision:rule.revision});
     if(outcome.hit) issues.push({id:`${rule.id}-${issues.length}`,ruleId:rule.id,name:rule.name,severity:rule.severity,message:rule.message,spans:outcome.spans,sourceType:'CUSTOM',sourceTitle:'自定义规则（非平台政策）',sourceUrl:'',revision:rule.revision});
   }
